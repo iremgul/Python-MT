@@ -1,0 +1,290 @@
+import os
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSETS = os.path.join(BASE_DIR, "assets")
+
+import pygame
+import random
+import sys
+
+FPS = 60
+
+MOVE_DURATION_MS = 450
+
+SPAWN_MIN_MS = 900
+SPAWN_MAX_MS = 1400
+
+START_SPEED = 6.0
+SPEED_INC = 1.2
+SPEED_INC_EVERY_MS = 30_000
+
+
+class Button:
+    def __init__(self, rect, text):
+        self.rect = pygame.Rect(rect)
+        self.text = text
+
+    def draw(self, screen, font, hover=False):
+        border = (255, 255, 255)
+        fill = (40, 40, 40) if not hover else (70, 70, 70)
+        pygame.draw.rect(screen, fill, self.rect, border_radius=10)
+        pygame.draw.rect(screen, border, self.rect, width=2, border_radius=10)
+        label = font.render(self.text, True, (255, 255, 255))
+        screen.blit(label, label.get_rect(center=self.rect.center))
+
+    def hit(self, pos):
+        return self.rect.collidepoint(pos)
+
+class Dino:
+    def __init__(self, img1, img2, y_levels):
+        self.img1 = img1
+        self.img2 = img2
+        self.y_levels = y_levels
+
+        self.level_index = len(y_levels) // 2  #ortadan
+        self.x = 120
+        self.y = y_levels[self.level_index]
+
+        self.action_until = 0
+        self.target_y = self.y
+
+        self.rect = self.current_image().get_rect(midleft=(self.x, self.y))
+        self.mask = pygame.mask.from_surface(self.current_image())
+
+    def current_image(self):
+        now = pygame.time.get_ticks()
+        return self.img2 if now < self.action_until else self.img1
+
+    def move_step(self, direction):
+        new_index = self.level_index + direction
+
+        if 0 <= new_index < len(self.y_levels):
+            self.level_index = new_index
+            self.target_y = self.y_levels[self.level_index]
+            self.action_until = pygame.time.get_ticks() + MOVE_DURATION_MS
+
+    def update(self):
+        dy = self.target_y - self.y
+        self.y += dy * 0.18
+
+        img = self.current_image()
+        self.rect = img.get_rect(midleft=(self.x, self.y))
+        self.mask = pygame.mask.from_surface(img)
+
+    def draw(self, screen):
+        screen.blit(self.current_image(), self.rect)
+
+
+class Obstacle:
+    def __init__(self, img, x, y):
+        self.img = img
+        self.rect = img.get_rect(topleft=(x, y))
+        self.mask = pygame.mask.from_surface(img)
+        self.passed = False
+
+    def update(self, speed):
+        self.rect.x -= int(speed)
+
+    def draw(self, screen):
+        screen.blit(self.img, self.rect)
+
+
+def load_image(path, alpha=True, colorkey=None):
+    img = pygame.image.load(path)
+    img = img.convert_alpha() if alpha else img.convert()
+    if colorkey is not None:
+        img.set_colorkey(colorkey)
+    return img
+
+
+
+def main():
+    pygame.init()
+    pygame.mixer.init()
+
+    SCREEN_INFO = pygame.display.Info()
+    WIDTH, HEIGHT = SCREEN_INFO.current_w, SCREEN_INFO.current_h
+    screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.FULLSCREEN)
+    pygame.display.set_caption("Dino Fly (Basit)")
+    clock = pygame.time.Clock()
+
+    font = pygame.font.SysFont("arial", 24, bold=True)
+    big_font = pygame.font.SysFont("arial", 34, bold=True)
+
+    GROUND_Y = int(HEIGHT * 0.88)
+    Y_LEVELS = [
+        int(HEIGHT * 0.25),  #üst
+        int(HEIGHT * 0.35),
+        int(HEIGHT * 0.45),  #orta
+        int(HEIGHT * 0.60),
+        int(HEIGHT * 0.72),  #alt
+    ]
+
+    bg = load_image(os.path.join(ASSETS, "background.jpg"), alpha=False)
+    dino1 = load_image(os.path.join(ASSETS, "dino1.png"))
+    dino2 = load_image(os.path.join(ASSETS, "dino2.png"))
+    dino3 = load_image(os.path.join(ASSETS, "dino3.png"))
+    cactus = load_image(os.path.join(ASSETS, "cactus.png"))
+    kus = load_image(os.path.join(ASSETS, "bird.png"))
+    BG_MUSIC = os.path.join(ASSETS, "noncut.ogg")
+    CRASH_MUSIC = os.path.join(ASSETS, "crash_music.ogg")
+    
+    pygame.mixer.music.load(BG_MUSIC)
+    pygame.mixer.music.set_volume(0.4)
+    pygame.mixer.music.play(-1)  #loop için -1
+
+    dino1 = pygame.transform.smoothscale(dino1, (120, 45))
+    dino2 = pygame.transform.smoothscale(dino2, (120,50))
+    dino3 = pygame.transform.smoothscale(dino3, (450, 450))
+    cactus = pygame.transform.smoothscale(cactus, (160, 50))
+    kus = pygame.transform.smoothscale(kus, (120, 100))
+
+    bg = pygame.transform.scale(bg, (WIDTH, HEIGHT))
+
+    dino = Dino(dino1, dino2, Y_LEVELS)
+
+    obstacles = []
+    score = 0
+    speed = START_SPEED
+    last_speed_inc = pygame.time.get_ticks()
+
+    next_spawn_at = pygame.time.get_ticks() + 1500
+
+    paused_on_collision = False
+
+    btn_continue = Button((WIDTH//2 - 160, HEIGHT//2 + 30, 140, 55), "Devam")
+    btn_quit = Button((WIDTH//2 + 20, HEIGHT//2 + 30, 140, 55), "Çık")
+    btn_exit_game = Button((WIDTH - 150, 20, 120, 45), "Çıkış")
+
+    def spawn_obstacle():
+        x = WIDTH + 40
+        kind = random.choice(["cactus", "bird"])
+
+        if kind == "bird":
+            img = kus
+            #üst – orta
+            y = random.choice(Y_LEVELS[:3])
+        else:
+            img = cactus
+            #orta – alt
+            y = random.choice(Y_LEVELS[2:])
+
+        obstacles.append(Obstacle(img, x, y))
+
+    def reset_after_collision():
+        nonlocal obstacles, paused_on_collision
+
+        pygame.mixer.music.stop()
+
+        pygame.mixer.music.load(BG_MUSIC)
+        pygame.mixer.music.play(-1)
+
+        obstacles = []
+        paused_on_collision = False
+
+        mid_index = len(Y_LEVELS) // 2
+        dino.level_index = mid_index
+        dino.target_y = Y_LEVELS[mid_index]
+        dino.y = Y_LEVELS[mid_index]
+
+    running = True
+    while running:
+        clock.tick(FPS)
+        now = pygame.time.get_ticks()
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+
+            if not paused_on_collision and event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_UP:
+                    dino.move_step(-1)
+                elif event.key == pygame.K_DOWN:
+                    dino.move_step(+1)
+
+            if paused_on_collision and event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if btn_continue.hit(event.pos):
+                    reset_after_collision()
+                elif btn_quit.hit(event.pos):
+                    running = False
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if btn_exit_game.hit(event.pos):
+                    running = False
+
+        if not paused_on_collision and (now - last_speed_inc) >= SPEED_INC_EVERY_MS:
+            speed += SPEED_INC
+            last_speed_inc = now
+
+        if not paused_on_collision and now >= next_spawn_at:
+            spawn_obstacle()
+            next_spawn_at = now + random.randint(SPAWN_MIN_MS, SPAWN_MAX_MS)
+
+        if not paused_on_collision:
+            dino.update()
+
+            for ob in obstacles:
+                ob.update(speed)
+
+                if not ob.passed and ob.rect.right < dino.rect.left:
+                    ob.passed = True
+                    score += int(10 + speed * 2)
+
+            obstacles = [o for o in obstacles if o.rect.right > -80]
+
+            for ob in obstacles:
+                offset = (ob.rect.x - dino.rect.x, ob.rect.y - dino.rect.y)
+                if dino.mask.overlap(ob.mask, offset):
+                    paused_on_collision = True
+
+                    pygame.mixer.music.stop()
+
+                    pygame.mixer.music.load(CRASH_MUSIC)
+                    pygame.mixer.music.play(0)
+
+                    break
+
+        screen.blit(bg, (0, 0))
+
+        for ob in obstacles:
+            ob.draw(screen)
+
+        if paused_on_collision:
+            rect = dino3.get_rect(
+                midtop=(WIDTH // 2, 20)
+            )
+            screen.blit(dino3, rect)
+
+        else:
+            dino.draw(screen)
+
+        score_text = font.render(f"Skor: {score}   Hız: {speed:.1f}", True, (255, 255, 255))
+        screen.blit(score_text, (20, 15))
+
+        if paused_on_collision:
+            overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            overlay.fill((0, 0, 0, 160))
+            screen.blit(overlay, (0, 0))
+
+            title = big_font.render("Çarpıştın! Devam mı etmek istersin, çıkmak mı?", True, (255, 255, 255))
+            screen.blit(title, title.get_rect(center=(WIDTH//2, HEIGHT//2 - 35)))
+
+            mouse_pos = pygame.mouse.get_pos()
+            btn_continue.draw(screen, font, hover=btn_continue.hit(mouse_pos))
+            btn_quit.draw(screen, font, hover=btn_quit.hit(mouse_pos))
+
+        mouse_pos = pygame.mouse.get_pos()
+        btn_exit_game.draw(
+            screen,
+            font,
+            hover=btn_exit_game.hit(mouse_pos)
+        )
+        btn_exit_game = Button((20, 60, 120, 45), "ÇIKIŞ")
+
+        pygame.display.flip()
+
+
+    pygame.quit()
+    sys.exit()
+
+
+if __name__ == "__main__":
+    main()
